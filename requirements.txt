@@ -1,0 +1,15 @@
+# Install CUDA torch first (the default pip wheel on Windows is CPU-only):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+torch>=2.4
+transformers>=4.46
+peft>=0.13
+bitsandbytes>=0.43   # >=0.43 has native Windows wheels
+datasets
+accelerate
+wandb
+pyyaml
+numpy
+matplotlib
+pillow
+pytest
+trl                  # reference only: used in tests to cross-check losses, never as the implementation

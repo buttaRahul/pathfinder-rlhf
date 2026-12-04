@@ -1,0 +1,33 @@
+# SFT, moves variant.  python -m algos.sft --config configs/sft_moves.yaml [key=value ...]
+model: Qwen/Qwen2.5-0.5B
+run_name: sft_moves
+out_dir: checkpoints
+train_file: data/sft_moves.train.jsonl
+val_file: data/sft_moves.val.jsonl
+max_train: null        # e.g. 20000 for a quick run
+max_val: 500
+max_len: 256           # prompt + completion tokens; longer examples are dropped
+seed: 0
+
+epochs: 1
+micro_batch_size: 16
+grad_accum: 2          # 32 sequences per optimizer step
+lr: 1.0e-5
+weight_decay: 0.0
+warmup_steps: 50
+max_grad_norm: 1.0
+eight_bit_adam: true
+grad_checkpointing: true
+lora:
+  r: 0                 # >0 -> LoRA (then use lr ~2e-4)
+  alpha: 128
+  dropout: 0.05
+
+log_every: 10
+eval_every: 500
+eval_sets_during: [in_dist, trap]
+eval_limit: 200
+eval_batch_size: 64
+final_eval_limit: null # all 1000 maps per set
+max_new_tokens: 128
+wandb: false

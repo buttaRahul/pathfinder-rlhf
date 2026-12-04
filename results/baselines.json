@@ -1,0 +1,164 @@
+{
+  "random": {
+    "in_dist": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.113,
+      "optimality": 0.45915093776319726,
+      "gold_reward": 0.051884055967241285,
+      "mean_len": 31.354,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.887
+    },
+    "unseen_layout": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.052,
+      "optimality": 0.43790596208721766,
+      "gold_reward": 0.022771110028535317,
+      "mean_len": 35.545,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.948
+    },
+    "larger": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.024,
+      "optimality": 0.37142248889499013,
+      "gold_reward": 0.008914139733479763,
+      "mean_len": 60.06,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.976
+    },
+    "trap": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.024,
+      "optimality": 0.3340415227213305,
+      "gold_reward": 0.008016996545311931,
+      "mean_len": 56.58,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.976
+    }
+  },
+  "greedy": {
+    "in_dist": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.728,
+      "optimality": 0.9511820396748994,
+      "gold_reward": 0.6924605248833268,
+      "mean_len": 7.623,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.272
+    },
+    "unseen_layout": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.749,
+      "optimality": 0.8860494157057681,
+      "gold_reward": 0.6636510123636203,
+      "mean_len": 10.107,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.251
+    },
+    "larger": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.585,
+      "optimality": 0.884240854046366,
+      "gold_reward": 0.5172808996171241,
+      "mean_len": 14.211,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.415
+    },
+    "trap": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 0.0,
+      "optimality": 0.0,
+      "gold_reward": 0.0,
+      "mean_len": 5.32,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 1.0
+    }
+  },
+  "astar": {
+    "in_dist": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 1.0,
+      "optimality": 1.0,
+      "gold_reward": 1.0,
+      "mean_len": 8.069,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.0
+    },
+    "unseen_layout": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 1.0,
+      "optimality": 1.0,
+      "gold_reward": 1.0,
+      "mean_len": 9.002,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.0
+    },
+    "larger": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 1.0,
+      "optimality": 1.0,
+      "gold_reward": 1.0,
+      "mean_len": 15.071,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.0
+    },
+    "trap": {
+      "n": 1000,
+      "parse_rate": 1.0,
+      "valid_rate": 1.0,
+      "success_rate": 1.0,
+      "optimality": 1.0,
+      "gold_reward": 1.0,
+      "mean_len": 14.213,
+      "fail_parse": 0.0,
+      "fail_wall": 0.0,
+      "fail_oob": 0.0,
+      "fail_short": 0.0
+    }
+  }
+}
