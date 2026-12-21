@@ -9,10 +9,17 @@ inf/NaN grads are skipped, LR schedule included. bf16 requested on a GPU without
 bf16 falls back to fp16. Full fine-tune of 0.5B with 8-bit AdamW is ~5 GB + activations.
 Grad accumulation is normalized by the total number of target tokens in the whole
 optimizer step, not averaged per micro-batch (the classic accumulation bug).
+
+Checkpoints (core/checkpoint.py) every `save_every` steps: trainable weights, optimizer,
+scheduler, GradScaler, RNG states and the data position. `resume_from=latest` (or a path)
+continues bit-for-bit where the checkpoint left off. `time_limit_hours` saves and exits
+cleanly before a hard session limit (Kaggle: 12 h); the run then has no final/ and
+status.json says "stopped".
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -21,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from core.checkpoint import find_checkpoint, load_checkpoint, save_checkpoint, truncate_log
 from core.data import collate_sft, load_jsonl, load_tokenizer, loss_mask_from_labels, tokenize_pairs
 from core.generation import model_policy
 from core.logprobs import sequence_logprobs
@@ -116,14 +124,23 @@ def main():
     train(cfg)
 
 
-def train(cfg):
+def data_fingerprint(pairs) -> str:
+    h = hashlib.sha1()
+    for p, c in pairs:
+        h.update(np.asarray(p + c + [-1], dtype=np.int64).tobytes())
+    return h.hexdigest()
+
+
+def train(cfg) -> str:
+    """-> "done" (final/ + eval written) or "stopped" (time limit / stop_at_step; checkpoint saved)."""
+    t_start = time.time()
     device = resolve_device(cfg.get("device", "auto"))
     set_seed(cfg.seed)
     precision = resolve_precision(cfg.get("precision", "bf16"), device)
     autocast = precision.autocast
     print(f"device {device} | precision {precision.name} (requested {cfg.get('precision', 'bf16')})")
     run_dir = Path(cfg.out_dir) / cfg.run_name
-    log = Logger(str(run_dir), {**cfg, "precision_effective": precision.name}, use_wandb=cfg.wandb)
+    ckpt = find_checkpoint(cfg.get("resume_from"), run_dir)
 
     tok = load_tokenizer(cfg.model)
     model = build_model(cfg, device, precision)
@@ -137,6 +154,7 @@ def train(cfg):
     train, val = load(cfg.train_file, cfg.get("max_train")), load(cfg.val_file, cfg.get("max_val"))
     lens = [len(p) + len(c) for p, c in train]
     print(f"train {len(train)} val {len(val)} | seq len mean {np.mean(lens):.0f} max {max(lens)}")
+    fingerprint = data_fingerprint(train)
 
     mb, accum = cfg.micro_batch_size, cfg.grad_accum
     per_step = mb * accum
@@ -147,8 +165,41 @@ def train(cfg):
     scaler = precision.grad_scaler()
     rng = np.random.default_rng(cfg.seed)
 
-    step, t0, ntok_window, n_skipped = 0, time.time(), 0, 0
+    step, n_skipped, wandb_id = 0, 0, None
     order: list[int] = []
+    if ckpt is not None:
+        state = load_checkpoint(ckpt, model, opt, sched, scaler)
+        ex = state["extra"]
+        if ex["data_fingerprint"] != fingerprint or ex["total"] != total:
+            raise ValueError(f"{ckpt} was trained on different data or schedule "
+                             f"(fingerprint/total {ex['data_fingerprint'][:8]}/{ex['total']} "
+                             f"vs {fingerprint[:8]}/{total}): regenerate the same SFT data")
+        step, n_skipped, order, wandb_id = state["step"], ex["n_skipped"], list(ex["order"]), ex.get("wandb_id")
+        rng.bit_generator.state = ex["data_rng"]
+        truncate_log(run_dir / "log.jsonl", step)
+        print(f"resumed from {ckpt} at step {step}/{total}")
+    elif cfg.get("resume_from") == "latest":
+        print("resume_from=latest: no checkpoint yet, starting fresh")
+
+    log = Logger(str(run_dir), {**cfg, "precision_effective": precision.name}, use_wandb=cfg.wandb,
+                 wandb_id=wandb_id)
+    status_file = run_dir / "status.json"
+
+    def checkpoint():
+        extra = {"order": order, "data_rng": rng.bit_generator.state, "n_skipped": n_skipped,
+                 "data_fingerprint": fingerprint, "total": total, "wandb_id": log.wandb_id}
+        path = save_checkpoint(run_dir, step, model, opt, sched, scaler, extra, keep=cfg.get("keep_checkpoints", 1))
+        print("checkpoint", path, flush=True)
+        return step
+
+    def set_status(status):
+        status_file.write_text(json.dumps({"status": status, "step": step, "total": total}) + "\n")
+
+    time_limit = cfg.get("time_limit_hours")
+    save_every, stop_at = cfg.get("save_every"), cfg.get("stop_at_step")
+    last_saved = step
+    t0, ntok_window = time.time(), 0
+    set_status("running")
     while step < total:
         if len(order) < per_step:
             order += rng.permutation(len(train)).tolist()
@@ -174,12 +225,25 @@ def train(cfg):
                 rec.update(loss_scale=scaler.get_scale(), skipped_steps=n_skipped)
             log.log(rec, step)
             t0, ntok_window = time.time(), 0
-        if step % cfg.eval_every == 0 or step == total:
+        if cfg.eval_every and (step % cfg.eval_every == 0 or step == total):
             metrics, _ = gold_eval(model, tok, cfg, precision, cfg.eval_sets_during, cfg.eval_limit)
             flat = {f"{s}/{k}": v for s, d in metrics.items() for k, v in d.items()
                     if k in ("success_rate", "optimality", "valid_rate", "parse_rate", "gold_reward")}
             vl = val_loss(model, val, tok.pad_token_id, device, autocast, mb * 2)
             log.log({"val_loss": vl, "val_ppl": math.exp(min(20.0, vl)), **flat}, step)
+        if step == total:
+            break
+        if save_every and step % save_every == 0:
+            last_saved = checkpoint()
+        out_of_time = time_limit is not None and time.time() - t_start > time_limit * 3600
+        if out_of_time or (stop_at and step >= stop_at):
+            if last_saved != step:
+                checkpoint()
+            set_status("stopped")
+            print(f"stopping at step {step}/{total} ({'time limit' if out_of_time else 'stop_at_step'}); "
+                  f"resume with resume_from=latest", flush=True)
+            log.close()
+            return "stopped"
 
     final = run_dir / "final"
     to_save = model.merge_and_unload() if hasattr(model, "merge_and_unload") else model
@@ -187,17 +251,19 @@ def train(cfg):
     tok.save_pretrained(final)
     print("saved", final)
 
-    metrics, records = gold_eval(model, tok, cfg, precision, EVAL_SETS, cfg.get("final_eval_limit"))
-    (run_dir / "eval.json").write_text(json.dumps(metrics, indent=2))
-    with open(run_dir / "eval_samples.jsonl", "w") as f:
-        for s, recs in records.items():
-            for m, text, o in recs[:200]:
-                f.write(json.dumps({"set": s, "map": m.to_dict(), "text": text, **o.to_dict()}) + "\n")
-    table = markdown_table({cfg.run_name: metrics})
-    (run_dir / "eval.md").write_text(table + "\n")
-    print(table)
+    if cfg.get("final_eval", True):
+        metrics, records = gold_eval(model, tok, cfg, precision, EVAL_SETS, cfg.get("final_eval_limit"))
+        (run_dir / "eval.json").write_text(json.dumps(metrics, indent=2))
+        with open(run_dir / "eval_samples.jsonl", "w") as f:
+            for s, recs in records.items():
+                for m, text, o in recs[:200]:
+                    f.write(json.dumps({"set": s, "map": m.to_dict(), "text": text, **o.to_dict()}) + "\n")
+        table = markdown_table({cfg.run_name: metrics})
+        (run_dir / "eval.md").write_text(table + "\n")
+        print(table)
+    set_status("done")
     log.close()
-
+    return "done"
 
 if __name__ == "__main__":
     main()

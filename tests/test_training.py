@@ -143,3 +143,119 @@ def test_bf16_path_unchanged():
     assert not skipped and sched.last_epoch == 1
     if ref is not None:
         assert abs(gnorm - ref) < 1e-6
+
+
+# ---------------------------------------------------------------- checkpoint / resume
+TOKENIZER = "Qwen/Qwen2.5-0.5B"
+
+
+@pytest.fixture(scope="module")
+def tiny_setup(tmp_path_factory):
+    """A tiny random Qwen2 saved to disk + 64/8 SFT rows from the real data format."""
+    pytest.importorskip("transformers")
+    import json
+    import numpy as np
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from core.data import load_tokenizer
+    from env.format import format_completion, format_prompt
+    from env.maps import sample_map
+    from env.solvers import astar
+
+    d = tmp_path_factory.mktemp("tiny")
+    tok = load_tokenizer(TOKENIZER)
+    torch.manual_seed(0)
+    Qwen2ForCausalLM(Qwen2Config(
+        vocab_size=len(tok), hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=512, tie_word_embeddings=True,
+    )).save_pretrained(d / "model")
+    tok.save_pretrained(d / "model")
+    rng = np.random.default_rng(0)
+    for split, n in (("train", 64), ("val", 8)):
+        with open(d / f"{split}.jsonl", "w") as f:
+            for _ in range(n):
+                m = sample_map(rng, "random", int(rng.integers(5, 7)))
+                f.write(json.dumps({"prompt": format_prompt(m), "completion": format_completion(m, astar(m))}) + "\n")
+    return d
+
+
+def _cfg(d, run_name, **kw):
+    over = dict(model=str(d / "model"), train_file=str(d / "train.jsonl"), val_file=str(d / "val.jsonl"),
+                out_dir=str(d / "runs"), run_name=run_name, device="cpu", epochs=1.5, micro_batch_size=4,
+                grad_accum=2, lr=1e-3, warmup_steps=2, log_every=1, eval_every=0, final_eval=False,
+                eight_bit_adam=False, grad_checkpointing=False, save_every=4, max_val=8)
+    over.update(kw)
+    return load_config(ROOT / "configs" / "sft_moves.yaml", [f"{k}={v}" for k, v in over.items()])
+
+
+def _train_log(d, run_name):
+    import json
+    recs = [json.loads(line) for line in (d / "runs" / run_name / "log.jsonl").read_text().splitlines()]
+    return [r for r in recs if "loss" in r]
+
+
+def _final_weights(d, run_name):
+    from safetensors.torch import load_file
+    return load_file(str(d / "runs" / run_name / "final" / "model.safetensors"))
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_resume_reproduces_uninterrupted_run(tiny_setup, crash):
+    """Train 12 steps (1.5 epochs, so the data order wraps) in one go; then train 6, stop,
+    resume and finish. Losses, grad norms, LRs and final weights must match.
+    crash=True: the step-6 checkpoint is lost, so the run resumes from step 4 and the log
+    records of steps 5-6 written after that checkpoint have to be dropped."""
+    import json
+    import shutil
+    from algos.sft import train
+    from core.checkpoint import list_checkpoints
+
+    d = tiny_setup
+    if not (d / "runs" / "full").exists():
+        assert train(_cfg(d, "full")) == "done"
+    ref = _train_log(d, "full")
+    assert [r["step"] for r in ref] == list(range(1, 13))
+
+    name = f"resumed_crash{int(crash)}"
+    assert train(_cfg(d, name, stop_at_step=6, keep_checkpoints=2)) == "stopped"
+    run = d / "runs" / name
+    assert json.loads((run / "status.json").read_text())["status"] == "stopped"
+    assert not (run / "final").exists()
+    assert [p.name for p in list_checkpoints(run)] == ["step_000004", "step_000006"]
+    if crash:
+        shutil.rmtree(run / "checkpoints" / "step_000006")
+        (run / "checkpoints" / "latest").write_text("step_000004")
+    assert train(_cfg(d, name, resume_from="latest")) == "done"
+    assert json.loads((run / "status.json").read_text())["status"] == "done"
+
+    got = _train_log(d, name)
+    assert [r["step"] for r in got] == list(range(1, 13))
+    for a, b in zip(ref, got):
+        for k in ("loss", "grad_norm", "lr", "epoch"):
+            assert abs(a[k] - b[k]) <= 1e-6 * max(1.0, abs(a[k])), (a["step"], k, a[k], b[k])
+    wa, wb = _final_weights(d, "full"), _final_weights(d, name)
+    assert wa.keys() == wb.keys()
+    for k in wa:
+        assert torch.allclose(wa[k], wb[k], atol=1e-6), k
+
+
+def test_find_checkpoint(tmp_path):
+    from core.checkpoint import find_checkpoint
+    assert find_checkpoint(None, tmp_path) is None
+    assert find_checkpoint("latest", tmp_path) is None  # nothing yet -> start fresh
+    with pytest.raises(FileNotFoundError):
+        find_checkpoint(str(tmp_path / "nope"), tmp_path)
+    ck = tmp_path / "checkpoints" / "step_000010"
+    ck.mkdir(parents=True)
+    (ck / "state.pt").write_bytes(b"")
+    (tmp_path / "checkpoints" / "latest").write_text("step_000010")
+    assert find_checkpoint("latest", tmp_path) == ck
+    assert find_checkpoint(str(tmp_path), "elsewhere") == ck  # run dir of a previous session
+    assert find_checkpoint(str(ck), "elsewhere") == ck
+
+
+def test_resume_rejects_different_data(tiny_setup):
+    from algos.sft import train
+    d = tiny_setup
+    assert train(_cfg(d, "mismatch", stop_at_step=2)) == "stopped"
+    with pytest.raises(ValueError, match="different data"):
+        train(_cfg(d, "mismatch", resume_from="latest", max_train=40))

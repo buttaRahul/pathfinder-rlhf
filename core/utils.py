@@ -51,7 +51,8 @@ def set_seed(seed: int) -> None:
 class Logger:
     """Prints, appends to <run_dir>/log.jsonl, and mirrors to wandb if enabled."""
 
-    def __init__(self, run_dir: str, cfg: dict, use_wandb: bool = False, project: str = "rlhf-gridworld"):
+    def __init__(self, run_dir: str, cfg: dict, use_wandb: bool = False, project: str = "rlhf-gridworld",
+                 wandb_id: str | None = None):
         self.dir = Path(run_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "config.json").write_text(json.dumps(cfg, indent=2, default=str))
@@ -61,7 +62,13 @@ class Logger:
         if use_wandb:
             import wandb
 
-            self.wandb = wandb.init(project=project, name=self.dir.name, config=cfg, dir=str(self.dir))
+            # wandb_id: continue the same wandb run after a resume
+            self.wandb = wandb.init(project=project, name=self.dir.name, config=cfg, dir=str(self.dir),
+                                    id=wandb_id, resume="allow" if wandb_id else None)
+
+    @property
+    def wandb_id(self) -> str | None:
+        return self.wandb.id if self.wandb else None
 
     def log(self, metrics: dict, step: int, echo: bool = True) -> None:
         rec = {"step": step, "time": round(time.time() - self.t0, 1), **metrics}

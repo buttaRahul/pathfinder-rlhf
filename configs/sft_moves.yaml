@@ -32,4 +32,9 @@ eval_limit: 200
 eval_batch_size: 64
 final_eval_limit: null # all 1000 maps per set
 max_new_tokens: 128
+
+save_every: 250        # checkpoint (weights + optimizer + RNG + data position) every N steps
+keep_checkpoints: 1
+resume_from: null      # latest | <checkpoint or run dir>
+time_limit_hours: null # save and exit cleanly after this long (Kaggle sessions die at 12 h)
 wandb: false
