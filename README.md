@@ -11,7 +11,9 @@ and over-optimization of a learned reward model can be measured directly.
 - [x] SFT data generator (noisy teacher, moves-only and trace variants)
 - [x] `core/`: per-token log-probs, masking collator, batched left-padded generation, scalar RM/critic heads;
   tests for log-prob alignment, padding invariance and loss vs the HF labels loss
-- [x] SFT trainer (`algos/sft.py`): full fine-tune that fits an 8 GB RTX 4060
+- [x] SFT trainer (`algos/sft.py`): full fine-tune that fits in 8 GB; bf16 or fp16 + GradScaler; periodic
+  checkpoints with exact resume
+- [x] Kaggle notebook (`kaggle/`): both SFT variants in parallel on T4 x2, eval, outputs
 - [ ] SFT runs for both variants, with eval
 - [ ] Reward models → DPO → PPO → GRPO → analysis
 
@@ -64,7 +66,7 @@ python -m venv .venv
 ## Usage
 
 ```bash
-python -m pytest tests                       # env + core tests (41)
+python -m pytest tests                       # env, core and trainer tests (54)
 python -m eval.make_eval_sets                # already done; eval/eval_sets/*.jsonl are frozen
 python -m eval.baselines                     # results/baselines.{md,json} + figures
 python -m data.make_sft --out data/sft_moves.jsonl
@@ -72,17 +74,53 @@ python -m data.make_sft --trace --out data/sft_trace.jsonl
 python -m algos.sft --config configs/sft_moves.yaml            # ~1 h on an RTX 4060 laptop
 python -m algos.sft --config configs/sft_trace.yaml            # ~2.5 h
 python -m algos.sft --config configs/sft_moves.yaml max_train=20000 run_name=quick   # overrides
+python -m algos.sft --config configs/sft_trace.yaml --device cuda:1 precision=fp16   # 2nd GPU, fp16
+python -m algos.sft --config configs/sft_moves.yaml resume_from=latest               # continue a stopped run
+python -m scripts.check_precision --precision fp16 --device cuda:0   # fp16 vs fp32 sanity check
+python -m eval.eval_model --model checkpoints/sft_moves/final         # re-run the gold eval on a saved model
 ```
 
 Outputs go to `checkpoints/<run_name>/`: `final/` (HF model), `log.jsonl`, `eval.json`, `eval.md`,
-`eval_samples.jsonl`.
+`eval_samples.jsonl`, `status.json`, and `checkpoints/step_N/` + `checkpoints/latest` (every `save_every`
+steps; weights, optimizer, scheduler, loss scale, RNG and data position). `time_limit_hours=H` saves a
+checkpoint and exits cleanly after H hours; `resume_from=latest` continues bit-for-bit.
 
-### Notes from the GPU bring-up (RTX 4060 Laptop, 8 GB)
-- Full fine-tune = fp32 master weights + bf16 autocast + 8-bit AdamW + gradient checkpointing: ~5.6 GB peak.
-  Plain AdamW or no checkpointing goes past 8 GB and Windows silently spills to shared memory (3-10x slower).
+## Running on Kaggle
+
+Training runs on Kaggle notebooks (2x T4 16 GB, 12 h sessions): `kaggle/run_sft.ipynb` installs the
+dependencies, checks fp16, generates the SFT data, trains `sft_moves` on `cuda:0` and `sft_trace` on
+`cuda:1` in parallel, evaluates both and copies the results to `/kaggle/working`. If a session ends first,
+the latest checkpoint is copied too, and the next version resumes from it. Steps, resuming and the disk
+budget are in [`kaggle/README.md`](kaggle/README.md).
+
+## Hardware notes
+
+Same recipe everywhere: fp32 master weights, autocast for compute, 8-bit AdamW, gradient checkpointing.
+Only the autocast dtype depends on the GPU (`precision`, CLI-overridable, default `bf16`):
+
+| GPU | arch | memory | precision |
+|---|---|---|---|
+| RTX 4060 Laptop | Ada, sm_89 | 8 GB | bf16 autocast |
+| Tesla T4 (Kaggle) | Turing, sm_75 | 16 GB per card | fp16 autocast + GradScaler (no native bf16) |
+
+- bf16 requested on a GPU without native bf16 falls back to fp16 with a warning. The check uses
+  `torch.cuda.is_bf16_supported(including_emulation=False)`: the default counts emulated bf16 and says yes on a T4.
+- fp16: grads are unscaled before clipping (so `max_grad_norm` means the same thing), steps with inf/NaN
+  grads are skipped together with the LR schedule, and `loss_scale` / `skipped_steps` are logged.
+  `scripts/check_precision.py` compares fp16 against fp32 on eval-format data before long runs (finite
+  activations and their headroom to the fp16 max, NLL, gradient cosine, greedy agreement).
+- Under autocast with fp32 weights the residual stream stays fp32; only matmul outputs are half precision.
+  (The LoRA path loads the frozen base in the half dtype, so it is not covered by that.)
+- Eval generation runs under the same autocast dtype as training.
+- Effective batch is 32 sequences per optimizer step in both configs. On 16 GB cards `micro_batch_size` can go up
+  with `grad_accum` going down to match, which leaves the results comparable.
+
+Measured on the RTX 4060 Laptop (8 GB, Windows):
+- ~5.6 GB peak for the full fine-tune. Plain AdamW or no checkpointing goes past 8 GB and Windows silently
+  spills to shared memory (3-10x slower).
 - The LM head only runs on positions that carry loss (`sequence_logprobs(..., only_mask=...)`). With a 152k
   vocab, computing logits over prompt and padding positions fragmented memory into the same spill.
-- Measured ~2,500 tokens/s for the moves variant (micro-batch 16).
+- ~2,500 tokens/s for the moves variant (micro-batch 16).
 
 SFT data: 98k train / 2k val. The teacher is A* with probability 0.5, otherwise a random-waypoint detour
 (loop-erased, optimality 0.4–1). Mazes often have no detour, so the realized mix is
@@ -93,10 +131,12 @@ ends up too close to optimal.
 
 ```
 env/       grid.py maps.py solvers.py format.py reward.py render.py
-eval/      make_eval_sets.py evaluate.py baselines.py eval_sets/
+eval/      make_eval_sets.py evaluate.py eval_model.py baselines.py eval_sets/
 data/      make_sft.py
-core/      logprobs.py data.py generation.py heads.py utils.py
+core/      logprobs.py data.py generation.py heads.py checkpoint.py utils.py
 algos/     sft.py
 configs/   sft_moves.yaml sft_trace.yaml
-tests/     test_env.py test_core.py
+scripts/   check_precision.py
+kaggle/    run_sft.ipynb README.md
+tests/     test_env.py test_core.py test_training.py
 ```
