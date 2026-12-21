@@ -34,7 +34,7 @@ from core.generation import model_policy
 from core.logprobs import sequence_logprobs
 from core.utils import (Logger, Precision, cosine_schedule, load_config, make_optimizer,
                         resolve_device, resolve_precision, set_seed)
-from eval.evaluate import EVAL_SETS, evaluate, markdown_table
+from eval.evaluate import EVAL_SETS, evaluate, save_eval
 
 
 def build_model(cfg, device, precision: Precision):
@@ -253,14 +253,7 @@ def train(cfg) -> str:
 
     if cfg.get("final_eval", True):
         metrics, records = gold_eval(model, tok, cfg, precision, EVAL_SETS, cfg.get("final_eval_limit"))
-        (run_dir / "eval.json").write_text(json.dumps(metrics, indent=2))
-        with open(run_dir / "eval_samples.jsonl", "w") as f:
-            for s, recs in records.items():
-                for m, text, o in recs[:200]:
-                    f.write(json.dumps({"set": s, "map": m.to_dict(), "text": text, **o.to_dict()}) + "\n")
-        table = markdown_table({cfg.run_name: metrics})
-        (run_dir / "eval.md").write_text(table + "\n")
-        print(table)
+        print(save_eval(run_dir, cfg.run_name, metrics, records))
     set_status("done")
     log.close()
     return "done"

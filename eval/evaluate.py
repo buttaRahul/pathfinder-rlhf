@@ -49,3 +49,18 @@ def markdown_table(results: dict[str, dict[str, dict]], keys=("success_rate", "o
     rows = [f"| {meth} | " + " | ".join(f"{res[s][k]:.3f}" for s in sets for k in keys) + " |"
             for meth, res in results.items()]
     return "\n".join([head, sep, *rows])
+
+
+def save_eval(run_dir: str | Path, name: str, metrics: dict, records: dict, n_samples: int = 200) -> str:
+    """Write <run_dir>/eval.json, eval.md and eval_samples.jsonl (first n_samples per set);
+    returns the markdown table."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "eval.json").write_text(json.dumps(metrics, indent=2))
+    with open(run_dir / "eval_samples.jsonl", "w") as f:
+        for s, recs in records.items():
+            for m, text, o in recs[:n_samples]:
+                f.write(json.dumps({"set": s, "map": m.to_dict(), "text": text, **o.to_dict()}) + "\n")
+    table = markdown_table({name: metrics})
+    (run_dir / "eval.md").write_text(table + "\n")
+    return table
