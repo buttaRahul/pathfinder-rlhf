@@ -15,6 +15,9 @@ and over-optimization of a learned reward model can be measured directly.
   checkpoints with exact resume
 - [x] Kaggle notebook (`kaggle/`): both SFT variants in parallel on T4 x2, eval, outputs
 - [x] SFT runs for both variants, with eval (`results/sft.md`)
+- [x] Preference data pipeline: K samples per fresh map from the SFT policy, gold-scored, paired
+  (`data/sample_rollouts.py`, `data/make_prefs.py`, `kaggle/sample_prefs.ipynb`)
+- [ ] Preference data run (sft_moves, 20k maps x 8 samples)
 - [ ] Reward models → DPO → PPO → GRPO → analysis
 
 ## Environment
@@ -82,7 +85,7 @@ python -m venv .venv
 ## Usage
 
 ```bash
-python -m pytest tests                       # env, core and trainer tests (54)
+python -m pytest tests                       # env, core, trainer and preference-data tests (61)
 python -m eval.make_eval_sets                # already done; eval/eval_sets/*.jsonl are frozen
 python -m eval.baselines                     # results/baselines.{md,json} + figures
 python -m data.make_sft --out data/sft_moves.jsonl
@@ -94,7 +97,14 @@ python -m algos.sft --config configs/sft_trace.yaml --device cuda:1 precision=fp
 python -m algos.sft --config configs/sft_moves.yaml resume_from=latest               # continue a stopped run
 python -m scripts.check_precision --precision fp16 --device cuda:0   # fp16 vs fp32 sanity check
 python -m eval.eval_model --model checkpoints/sft_moves/final         # re-run the gold eval on a saved model
+python -m data.sample_rollouts --model checkpoints/sft_moves/final --out data/rollouts.jsonl \
+    --exclude data/sft_moves.train.jsonl data/sft_moves.val.jsonl      # K=8 gold-scored samples per fresh map
+python -m data.make_prefs --rollouts data/rollouts.jsonl --out data/prefs.jsonl   # pairs + stats
 ```
+
+Preference data: maps come from the SFT distribution with their own seed (1), and eval-set and SFT maps are excluded.
+Pairs are drawn per map from unique, EOS-terminated samples with different gold rewards. Labels come from the
+gold reward (`--label gold`, noise-free) or a simulated Bradley-Terry annotator (`--label bt`). Splits are by map.
 
 Outputs go to `checkpoints/<run_name>/`: `final/` (HF model), `log.jsonl`, `eval.json`, `eval.md`,
 `eval_samples.jsonl`, `status.json`, and `checkpoints/step_N/` + `checkpoints/latest` (every `save_every`
@@ -152,11 +162,11 @@ ends up too close to optimal.
 ```
 env/       grid.py maps.py solvers.py format.py reward.py render.py
 eval/      make_eval_sets.py evaluate.py eval_model.py baselines.py eval_sets/
-data/      make_sft.py
+data/      make_sft.py sample_rollouts.py make_prefs.py
 core/      logprobs.py data.py generation.py heads.py checkpoint.py utils.py
 algos/     sft.py
 configs/   sft_moves.yaml sft_trace.yaml
 scripts/   check_precision.py
-kaggle/    run_sft.ipynb README.md
-tests/     test_env.py test_core.py test_training.py
+kaggle/    run_sft.ipynb sample_prefs.ipynb README.md
+tests/     test_env.py test_core.py test_training.py test_prefs.py
 ```

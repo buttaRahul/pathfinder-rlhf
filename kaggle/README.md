@@ -1,9 +1,14 @@
-# Running SFT on Kaggle (T4 x2)
+# Running on Kaggle (T4 x2)
+
+Two notebooks, run in this order: `run_sft.ipynb` (SFT) and `sample_prefs.ipynb` (preference data). The settings
+are the same for both: Accelerator **GPU T4 x2**, Internet **on**, *Save & Run All (Commit)*.
+
+## SFT: `run_sft.ipynb`
 
 `run_sft.ipynb` trains both SFT variants of Qwen2.5-0.5B at the same time, one per GPU, then evaluates them
 and copies the results to the notebook output. It runs headless with *Save & Run All (Commit)*.
 
-## Setup
+### Setup
 
 1. Kaggle → *Create* → *Notebook* → *File* → *Import notebook* → upload `kaggle/run_sft.ipynb`.
 2. *Settings*: Accelerator **GPU T4 x2**, Internet **on**.
@@ -13,7 +18,7 @@ and copies the results to the notebook output. It runs headless with *Save & Run
    evaluates 100 maps per set, which checks the whole pipeline in about 20 minutes.
 5. *Save Version* → *Save & Run All (Commit)*.
 
-## What the notebook does
+### What the notebook does
 
 | step | detail |
 |---|---|
@@ -29,7 +34,7 @@ Measured (first full run): moves ~2,250 tok/s, 1.2 h. Trace ~1,990 tok/s, 2.3 h.
 included, takes 2.9 h of the 12 h session, so both runs finish in one session. The 4060 laptop did ~2,500 tok/s
 in bf16.
 
-## Precision on a T4
+### Precision on a T4
 
 The T4 is Turing (sm_75) and has no bf16. The configs default to `precision: bf16`, which is right for the
 4060. The notebook passes `precision=fp16`. Even without that, a bf16 request on a T4 falls back to fp16 with a warning.
@@ -40,7 +45,7 @@ A few skipped steps early on are normal while the scale calibrates. A steadily f
 `torch.cuda.is_bf16_supported()` returns **True** on a T4 by default, because it counts emulated bf16.
 The fallback checks with `including_emulation=False`.
 
-## If a session ends before training finishes
+### If a session ends before training finishes
 
 Sessions are capped at 12 h. Each run saves a checkpoint every `save_every` steps. When its time limit is
 reached it saves one more checkpoint, writes `status.json` = `stopped`, and exits cleanly, which leaves time for the
@@ -53,13 +58,13 @@ copy step. To continue:
    8-bit AdamW state, LR schedule, loss scale, RNG and data position. The SFT data is regenerated
    deterministically, and the trainer refuses to resume if its token-level fingerprint differs.
 
-## Disk
+### Disk
 
 A full-fine-tune checkpoint is about 3 GB (2 GB fp32 weights + about 1 GB 8-bit Adam state), and `final/`
 is about 2 GB (fp32). The worst-case output, with both runs unfinished, is about 6 GB, well under the 20 GB limit.
 The copy step checks the total.
 
-## Running by hand (e.g. in a Kaggle terminal)
+### Running by hand (e.g. in a Kaggle terminal)
 
 ```bash
 python -m scripts.check_precision --precision fp16 --device cuda:0
@@ -68,3 +73,29 @@ python -m algos.sft --config configs/sft_trace.yaml --device cuda:1 precision=fp
 wait
 python -m eval.eval_model --model checkpoints/sft_trace/final --max_new_tokens 512 --device cuda:1 --precision fp16
 ```
+
+## Preference data: `sample_prefs.ipynb`
+
+Samples K=8 completions per map from `sft_moves` on 20k fresh maps (10k per GPU) at temperature 1. It scores
+each sample with the gold reward and builds preference pairs.
+
+1. Create a notebook and import `kaggle/sample_prefs.ipynb`. Set **GPU T4 x2** and Internet **on**.
+2. *Add Input* → *Your Work* → the **run_sft** version with the finished `sft_moves/final`. The notebook finds
+   `**/sft_moves/final` under `/kaggle/input` by itself.
+3. Optional: `SMOKE_TEST = True` for a 200-map run first.
+4. *Save & Run All (Commit)*.
+
+Steps: clone + install → a **sanity eval** (greedy on 200 in_dist maps, which must reach > 0.7 success against the
+SFT eval's 0.828, to catch a wrong input or a broken load) → regenerate the SFT data only to exclude its maps →
+sample on both GPUs (`data/sample_rollouts.py`, one shard each) → build pairs on the CPU (`data/make_prefs.py`)
+→ copy to `/kaggle/working/prefs_sft_moves/`:
+
+| file | content |
+|---|---|
+| `rollouts/rollouts.shard{0,1}.jsonl` | one line per map: prompt, map, K samples with gold reward / failure type |
+| `prefs.train.jsonl`, `prefs.val.jsonl` | pairs (prompt, chosen, rejected, both rewards), split by map |
+| `prefs.stats.json` | sample success/fail rates, share of maps with reward spread, pair kinds, label accuracy |
+| `status.json`, `logs/` | completeness and sampler logs |
+
+The sampler stops between batches before the session ends. Attach the output, set `RESUME_FROM`, and commit
+again; resuming gives exactly the samples an uninterrupted run would. The output is tens of MB.
