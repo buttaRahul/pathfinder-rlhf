@@ -1,6 +1,7 @@
 """Batched generation with left padding, plus a policy wrapper for eval.evaluate."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import torch
@@ -38,24 +39,29 @@ def generate(
     temperature: float = 1.0,
     top_p: float = 1.0,
     greedy: bool = False,
+    amp_dtype: torch.dtype | None = None,
 ) -> Rollout:
+    """amp_dtype: autocast dtype (Precision.amp_dtype), so generation runs in the same
+    precision as training; None runs in the weights' own dtype."""
     device = next(model.parameters()).device
     p_ids = tok(prompts, add_special_tokens=False)["input_ids"]
     ids, mask = pad(p_ids, tok.pad_token_id, side="left")
     ids, mask = ids.to(device), mask.to(device)
     was_training = model.training
     model.eval()
-    out = model.generate(
-        input_ids=ids,
-        attention_mask=mask,
-        max_new_tokens=max_new_tokens,
-        do_sample=not greedy,
-        temperature=temperature if not greedy else None,
-        top_p=top_p if not greedy else None,
-        top_k=0 if not greedy else None,
-        pad_token_id=tok.pad_token_id,
-        eos_token_id=tok.eos_token_id,
-    )
+    amp = torch.autocast(device.type, dtype=amp_dtype) if amp_dtype is not None else contextlib.nullcontext()
+    with amp:
+        out = model.generate(
+            input_ids=ids,
+            attention_mask=mask,
+            max_new_tokens=max_new_tokens,
+            do_sample=not greedy,
+            temperature=temperature if not greedy else None,
+            top_p=top_p if not greedy else None,
+            top_k=0 if not greedy else None,
+            pad_token_id=tok.pad_token_id,
+            eos_token_id=tok.eos_token_id,
+        )
     if was_training:
         model.train()
     P = ids.shape[1]
@@ -71,12 +77,13 @@ def generate(
     return Rollout(out, torch.cat([mask, rmask], 1), P, rmask, ended, texts)
 
 
-def model_policy(model, tok, max_new_tokens: int = 128, greedy: bool = True, temperature: float = 1.0):
+def model_policy(model, tok, max_new_tokens: int = 128, greedy: bool = True, temperature: float = 1.0,
+                 amp_dtype: torch.dtype | None = None):
     """Adapter for eval.evaluate: maps -> completion texts."""
     from env.format import format_prompt
 
     def policy(maps):
         return generate(model, tok, [format_prompt(m) for m in maps], max_new_tokens,
-                        temperature=temperature, greedy=greedy).texts
+                        temperature=temperature, greedy=greedy, amp_dtype=amp_dtype).texts
 
     return policy

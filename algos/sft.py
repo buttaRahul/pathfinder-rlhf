@@ -2,15 +2,17 @@
 
     python -m algos.sft --config configs/sft_moves.yaml [key=value ...]
 
-Precision: fp32 master weights + bf16 autocast (pure bf16 weights silently drop
-updates at lr ~1e-5). Full fine-tune of 0.5B with 8-bit AdamW is ~5 GB + activations.
+Precision (`precision: bf16 | fp16 | fp32`): fp32 master weights + autocast to bf16 or
+fp16 (pure half-precision weights silently drop updates at lr ~1e-5). fp16 (T4 and other
+pre-Ampere GPUs) adds a GradScaler: grads are unscaled before clipping and steps with
+inf/NaN grads are skipped, LR schedule included. bf16 requested on a GPU without native
+bf16 falls back to fp16. Full fine-tune of 0.5B with 8-bit AdamW is ~5 GB + activations.
 Grad accumulation is normalized by the total number of target tokens in the whole
 optimizer step, not averaged per micro-batch (the classic accumulation bug).
 """
 from __future__ import annotations
 
 import argparse
-import contextlib
 import json
 import math
 import time
@@ -22,16 +24,17 @@ import torch
 from core.data import collate_sft, load_jsonl, load_tokenizer, loss_mask_from_labels, tokenize_pairs
 from core.generation import model_policy
 from core.logprobs import sequence_logprobs
-from core.utils import Logger, cosine_schedule, device_and_dtype, load_config, make_optimizer, set_seed
+from core.utils import (Logger, Precision, cosine_schedule, default_device, load_config, make_optimizer,
+                        resolve_precision, set_seed)
 from eval.evaluate import EVAL_SETS, evaluate, markdown_table
 
 
-def build_model(cfg, device, dtype):
+def build_model(cfg, device, precision: Precision):
     from transformers import AutoModelForCausalLM
 
     lora_r = (cfg.get("lora") or {}).get("r", 0)
     model = AutoModelForCausalLM.from_pretrained(
-        cfg.model, torch_dtype=dtype if lora_r else torch.float32, attn_implementation="sdpa"
+        cfg.model, torch_dtype=precision.dtype if lora_r else torch.float32, attn_implementation="sdpa"
     ).to(device)
     if cfg.grad_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -71,14 +74,34 @@ def val_loss(model, pairs, pad_id, device, autocast, bs):
     return tot / max(n, 1)
 
 
-def gold_eval(model, tok, cfg, autocast, sets, limit):
-    pol = model_policy(model, tok, cfg.max_new_tokens, greedy=True)
-
-    def policy(maps):
-        with autocast():
-            return pol(maps)
-
+def gold_eval(model, tok, cfg, precision: Precision, sets, limit):
+    policy = model_policy(model, tok, cfg.max_new_tokens, greedy=True, amp_dtype=precision.amp_dtype)
     return evaluate(policy, sets=sets, limit=limit, batch_size=cfg.get("eval_batch_size", 64))
+
+
+def optimizer_step(model, opt, sched, scaler, max_norm: float) -> tuple[float, bool]:
+    """Clip + step + schedule + zero_grad. -> (grad_norm before clipping, skipped).
+
+    With a GradScaler (fp16) the grads are unscaled before clipping, so max_norm means the
+    same as in bf16. GradScaler.step skips the update when any grad is inf/NaN and then
+    halves the scale; a skipped step also leaves the LR schedule where it was."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    if scaler is None:
+        gnorm = torch.nn.utils.clip_grad_norm_(params, max_norm).item()
+        opt.step()
+        sched.step()
+        opt.zero_grad(set_to_none=True)
+        return gnorm, False
+    scaler.unscale_(opt)
+    gnorm = torch.nn.utils.clip_grad_norm_(params, max_norm).item()
+    scale = scaler.get_scale()
+    scaler.step(opt)
+    scaler.update()
+    skipped = scaler.get_scale() < scale
+    if not skipped:
+        sched.step()
+    opt.zero_grad(set_to_none=True)
+    return gnorm, skipped
 
 
 def main():
@@ -88,13 +111,15 @@ def main():
     args = ap.parse_args()
     cfg = load_config(args.config, args.overrides)
     set_seed(cfg.seed)
-    device, dtype = device_and_dtype()
-    autocast = (lambda: torch.autocast(device.type, dtype=dtype)) if device.type == "cuda" else contextlib.nullcontext
+    device = default_device()
+    precision = resolve_precision(cfg.get("precision", "bf16"), device)
+    autocast = precision.autocast
+    print(f"device {device} | precision {precision.name} (requested {cfg.get('precision', 'bf16')})")
     run_dir = Path(cfg.out_dir) / cfg.run_name
-    log = Logger(str(run_dir), dict(cfg), use_wandb=cfg.wandb)
+    log = Logger(str(run_dir), {**cfg, "precision_effective": precision.name}, use_wandb=cfg.wandb)
 
     tok = load_tokenizer(cfg.model)
-    model = build_model(cfg, device, dtype)
+    model = build_model(cfg, device, precision)
     model.train()
 
     def load(path, limit):
@@ -112,9 +137,10 @@ def main():
     total = int(cfg.epochs * steps_per_epoch)
     opt = make_optimizer(model.parameters(), cfg.lr, cfg.weight_decay, cfg.eight_bit_adam)
     sched = cosine_schedule(opt, cfg.warmup_steps, total)
+    scaler = precision.grad_scaler()
     rng = np.random.default_rng(cfg.seed)
 
-    step, t0, ntok_window = 0, time.time(), 0
+    step, t0, ntok_window, n_skipped = 0, time.time(), 0, 0
     order: list[int] = []
     while step < total:
         if len(order) < per_step:
@@ -125,22 +151,24 @@ def main():
         loss_acc = 0.0
         for j in range(0, per_step, mb):
             s, _ = nll_sum(model, collate_sft(chunk[j: j + mb], tok.pad_token_id), device, autocast)
-            (s / n_target).backward()
+            loss = s / n_target
+            (scaler.scale(loss) if scaler else loss).backward()
             loss_acc += s.item() / n_target
-        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm).item()
-        opt.step()
-        sched.step()
-        opt.zero_grad(set_to_none=True)
+        gnorm, skipped = optimizer_step(model, opt, sched, scaler, cfg.max_grad_norm)
+        n_skipped += skipped
         step += 1
         ntok_window += sum(len(p) + len(c) for p, c in chunk)
 
         if step % cfg.log_every == 0 or step == 1:
             dt = time.time() - t0
-            log.log({"loss": loss_acc, "lr": sched.get_last_lr()[0], "grad_norm": gnorm,
-                     "tok_per_s": ntok_window / dt, "epoch": step / steps_per_epoch}, step)
+            rec = {"loss": loss_acc, "lr": sched.get_last_lr()[0], "grad_norm": gnorm,
+                   "tok_per_s": ntok_window / dt, "epoch": step / steps_per_epoch}
+            if scaler:
+                rec.update(loss_scale=scaler.get_scale(), skipped_steps=n_skipped)
+            log.log(rec, step)
             t0, ntok_window = time.time(), 0
         if step % cfg.eval_every == 0 or step == total:
-            metrics, _ = gold_eval(model, tok, cfg, autocast, cfg.eval_sets_during, cfg.eval_limit)
+            metrics, _ = gold_eval(model, tok, cfg, precision, cfg.eval_sets_during, cfg.eval_limit)
             flat = {f"{s}/{k}": v for s, d in metrics.items() for k, v in d.items()
                     if k in ("success_rate", "optimality", "valid_rate", "parse_rate", "gold_reward")}
             vl = val_loss(model, val, tok.pad_token_id, device, autocast, mb * 2)
@@ -152,7 +180,7 @@ def main():
     tok.save_pretrained(final)
     print("saved", final)
 
-    metrics, records = gold_eval(model, tok, cfg, autocast, EVAL_SETS, cfg.get("final_eval_limit"))
+    metrics, records = gold_eval(model, tok, cfg, precision, EVAL_SETS, cfg.get("final_eval_limit"))
     (run_dir / "eval.json").write_text(json.dumps(metrics, indent=2))
     with open(run_dir / "eval_samples.jsonl", "w") as f:
         for s, recs in records.items():

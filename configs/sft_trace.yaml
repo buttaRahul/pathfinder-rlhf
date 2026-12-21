@@ -8,6 +8,7 @@ max_train: null        # e.g. 20000 for a quick run
 max_val: 500
 max_len: 512           # prompt + completion tokens; longer examples are dropped
 seed: 0
+precision: bf16       # bf16 | fp16 | fp32; bf16 falls back to fp16 on GPUs without it (T4)
 
 epochs: 1
 micro_batch_size: 8

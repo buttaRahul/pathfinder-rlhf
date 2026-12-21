@@ -1,10 +1,13 @@
 """Config, seeding, logging, optimizer/schedule, checkpoints."""
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import random
 import time
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -94,8 +97,60 @@ def cosine_schedule(opt, warmup: int, total: int, min_ratio: float = 0.1):
     return torch.optim.lr_scheduler.LambdaLR(opt, f)
 
 
-def device_and_dtype(prefer_bf16: bool = True):
-    if torch.cuda.is_available():
-        dt = torch.bfloat16 if prefer_bf16 and torch.cuda.is_bf16_supported() else torch.float16
-        return torch.device("cuda"), dt
-    return torch.device("cpu"), torch.float32
+PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
+
+def bf16_native(device: torch.device) -> bool:
+    """True only for hardware bf16 (sm_80+). torch.cuda.is_bf16_supported() defaults to
+    including_emulation=True and so returns True on a T4, where bf16 is emulated and slow."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    with torch.cuda.device(device):
+        try:
+            return torch.cuda.is_bf16_supported(including_emulation=False)
+        except TypeError:  # torch < 2.3 has no emulation path
+            return torch.cuda.is_bf16_supported()
+
+
+@dataclass(frozen=True)
+class Precision:
+    """Mixed-precision policy: fp32 master weights, autocast to `dtype` for compute.
+    fp16 additionally needs loss scaling (`grad_scaler()`); bf16 and fp32 do not."""
+
+    name: str  # effective precision: bf16 | fp16 | fp32
+    device: torch.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return PRECISIONS[self.name]
+
+    @property
+    def amp_dtype(self) -> torch.dtype | None:
+        """dtype for torch.autocast, None when not autocasting."""
+        return None if self.name == "fp32" else self.dtype
+
+    def autocast(self):
+        if self.amp_dtype is None:
+            return contextlib.nullcontext()
+        return torch.autocast(self.device.type, dtype=self.amp_dtype)
+
+    def grad_scaler(self):
+        return torch.amp.GradScaler(self.device.type) if self.name == "fp16" else None
+
+
+def resolve_precision(requested: str, device: torch.device) -> Precision:
+    """`requested` is bf16 | fp16 | fp32. Off CUDA everything runs in fp32. bf16 on a GPU
+    without native bf16 (e.g. T4, sm_75) falls back to fp16 with a warning."""
+    if requested not in PRECISIONS:
+        raise ValueError(f"precision must be one of {list(PRECISIONS)}, got {requested!r}")
+    if device.type != "cuda":
+        return Precision("fp32", device)
+    if requested == "bf16" and not bf16_native(device):
+        name = torch.cuda.get_device_name(device)
+        warnings.warn(f"bf16 requested but {name} has no native bf16: using fp16 + GradScaler", stacklevel=2)
+        return Precision("fp16", device)
+    return Precision(requested, device)
+
+
+def default_device() -> torch.device:
+    return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
