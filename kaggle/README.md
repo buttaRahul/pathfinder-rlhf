@@ -25,8 +25,9 @@ and copies the results to the notebook output. It runs headless with *Save & Run
 | eval | `eval/eval_model.py` on each finished run, on all four eval sets (1000 maps each), both GPUs in parallel |
 | copy | `/kaggle/working/<run>/`: `final/`, `eval.{json,md}`, `eval_samples.jsonl`, `log.jsonl`, `status.json`, `config.json`, and the train and eval logs. For an unfinished run it also copies the **latest** checkpoint, and no intermediate ones |
 
-Training throughput on a T4 has not been measured yet. The 4060 laptop did about 2,500 tok/s on the moves
-variant in bf16. Check `tok_per_s` in the logs of the first run.
+Measured (first full run): moves ~2,250 tok/s, 1.2 h. Trace ~1,990 tok/s, 2.3 h. The whole notebook, full eval
+included, takes 2.9 h of the 12 h session, so both runs finish in one session. The 4060 laptop did ~2,500 tok/s
+in bf16.
 
 ## Precision on a T4
 

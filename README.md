@@ -14,7 +14,7 @@ and over-optimization of a learned reward model can be measured directly.
 - [x] SFT trainer (`algos/sft.py`): full fine-tune that fits in 8 GB; bf16 or fp16 + GradScaler; periodic
   checkpoints with exact resume
 - [x] Kaggle notebook (`kaggle/`): both SFT variants in parallel on T4 x2, eval, outputs
-- [ ] SFT runs for both variants, with eval
+- [x] SFT runs for both variants, with eval (`results/sft.md`)
 - [ ] Reward models → DPO → PPO → GRPO → analysis
 
 ## Environment
@@ -52,6 +52,22 @@ Trap maps: greedy walks into the cup, A* goes around it.
 | random walk | 0.113 / 0.459 | 0.052 / 0.438 | 0.024 / 0.371 | 0.024 / 0.334 |
 | greedy | 0.728 / 0.951 | 0.749 / 0.886 | 0.585 / 0.884 | 0.000 / – |
 | A* | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 | 1.0 / 1.0 |
+
+## SFT results (1000 maps per set)
+
+Success / gold reward, greedy decoding. Details, failure breakdown and training curves are in [`results/sft.md`](results/sft.md).
+
+| method | in_dist | unseen_layout | larger | trap |
+|---|---|---|---|---|
+| greedy | 0.728 / 0.692 | 0.749 / 0.664 | 0.585 / 0.517 | 0.000 / 0.000 |
+| sft_moves | 0.828 / 0.808 | 0.791 / 0.767 | 0.065 / 0.062 | 0.520 / 0.513 |
+| sft_trace | 0.874 / 0.838 | 0.887 / 0.826 | 0.101 / 0.095 | 0.705 / 0.677 |
+
+- Trace beats moves everywhere, by the most on held-out rooms and trap maps.
+- Errors are collisions: parse failures ~0, valid ≈ success. Successful paths are near-optimal (0.93-0.99),
+  so the RL headroom is in success rate rather than path length.
+- `larger` (12/14, trained on 5-10) fails. The trace model never writes a two-digit coordinate, because
+  training grids never have one.
 
 ## Setup
 
@@ -121,6 +137,10 @@ Measured on the RTX 4060 Laptop (8 GB, Windows):
 - The LM head only runs on positions that carry loss (`sequence_logprobs(..., only_mask=...)`). With a 152k
   vocab, computing logits over prompt and padding positions fragmented memory into the same spill.
 - ~2,500 tokens/s for the moves variant (micro-batch 16).
+
+Measured on Kaggle T4 (fp16, one run per GPU): ~2,250 tok/s moves, ~1,990 tok/s trace. A full epoch takes 1.2 h
+(moves) and 2.3 h (trace), and the whole notebook 2.9 h. The loss scale settled at 2^13-2^16 with 1-3 skipped steps,
+all in the first 10 steps.
 
 SFT data: 98k train / 2k val. The teacher is A* with probability 0.5, otherwise a random-waypoint detour
 (loop-erased, optimality 0.4–1). Mazes often have no detour, so the realized mix is
