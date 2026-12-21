@@ -51,7 +51,7 @@ def set_seed(seed: int) -> None:
 class Logger:
     """Prints, appends to <run_dir>/log.jsonl, and mirrors to wandb if enabled."""
 
-    def __init__(self, run_dir: str, cfg: dict, use_wandb: bool = False, project: str = "rlhf-gridworld",
+    def __init__(self, run_dir: str, cfg: dict, use_wandb: bool = False, project: str = "pathfinder-rlhf",
                  wandb_id: str | None = None):
         self.dir = Path(run_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
