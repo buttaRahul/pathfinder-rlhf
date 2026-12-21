@@ -50,13 +50,14 @@ class LinearPeaks:
                         if isinstance(m, torch.nn.Linear)]
 
     def _hook(self, name):
+        @torch.no_grad()
         def f(_m, _inp, out):
-            o = out.detach()
-            if not torch.isfinite(o).all():
+            # No boolean indexing: on the LM head output that allocates int64 indices 4x its size.
+            peak = out.detach().abs().amax()
+            if not torch.isfinite(peak):
                 self.nonfinite.add(name)
-            fin = o[torch.isfinite(o)]
-            if fin.numel():
-                self.peak[name] = max(self.peak.get(name, 0.0), fin.abs().max().item())
+                peak = out.detach().abs().nan_to_num(0.0, posinf=0.0).amax()
+            self.peak[name] = max(self.peak.get(name, 0.0), peak.item())
         return f
 
     def remove(self):
@@ -86,7 +87,8 @@ def nll_and_grads(model, batches, device, precision: Precision | None):
         for p in model.parameters():  # manual unscale (no optimizer here)
             if p.grad is not None:
                 p.grad.div_(scale)
-    grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+    # on the CPU: a second fp32 copy of 0.5B grads does not fit next to the model on a 16 GB card
+    grads = {n: p.grad.detach().to("cpu", copy=True) for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad(set_to_none=True)
     return tot, torch.cat(lps), grads, scale
 
@@ -109,7 +111,8 @@ def main():
     ap.add_argument("--precision", default="fp16", choices=["fp16", "bf16"])
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--n", type=int, default=48, help="sequences per variant")
-    ap.add_argument("--batch_size", type=int, default=8)
+    ap.add_argument("--batch_size", type=int, default=4)
+    ap.add_argument("--no_grad_checkpointing", action="store_true", help="the trainer uses it by default")
     ap.add_argument("--n_generate", type=int, default=32)
     ap.add_argument("--max_nll_rel_diff", type=float, default=0.02)
     ap.add_argument("--min_grad_cos", type=float, default=0.99)
@@ -125,6 +128,9 @@ def main():
     tok = load_tokenizer(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float32,
                                                  attn_implementation="sdpa").to(device)
+    if not args.no_grad_checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.config.use_cache = False
     model.train()  # dropout is 0 in Qwen2; train mode matches the trainer
 
     report, ok = {"model": args.model, "precision": args.precision, "device": str(device)}, True
@@ -158,6 +164,8 @@ def main():
             "grads_finite": grads_finite,
             "grad_cosine": cos >= args.min_grad_cos,
         }
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         with torch.no_grad():
             gp = prompts[: args.n_generate]
             t32 = generate(model, tok, gp, 128 if not trace else 384, greedy=True).texts
