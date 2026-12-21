@@ -152,5 +152,19 @@ def resolve_precision(requested: str, device: torch.device) -> Precision:
     return Precision(requested, device)
 
 
-def default_device() -> torch.device:
-    return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+def resolve_device(spec: str | None = "auto") -> torch.device:
+    """'auto' (or None) -> cuda:0 if available else cpu; otherwise e.g. 'cuda:1', 'cpu'.
+    A CUDA device also becomes the current device, so bitsandbytes kernels, the CUDA RNG
+    and anything else that uses the default device land on it too."""
+    if spec in (None, "auto"):
+        spec = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dev = torch.device(spec)
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"device {spec!r} requested but CUDA is not available")
+        if dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        if dev.index >= torch.cuda.device_count():
+            raise ValueError(f"device {spec!r}: only {torch.cuda.device_count()} CUDA device(s)")
+        torch.cuda.set_device(dev)
+    return dev

@@ -1,6 +1,6 @@
 """Supervised fine-tuning on (prompt, completion) pairs, loss on completion + EOS only.
 
-    python -m algos.sft --config configs/sft_moves.yaml [key=value ...]
+    python -m algos.sft --config configs/sft_moves.yaml [--device cuda:1] [key=value ...]
 
 Precision (`precision: bf16 | fp16 | fp32`): fp32 master weights + autocast to bf16 or
 fp16 (pure half-precision weights silently drop updates at lr ~1e-5). fp16 (T4 and other
@@ -24,8 +24,8 @@ import torch
 from core.data import collate_sft, load_jsonl, load_tokenizer, loss_mask_from_labels, tokenize_pairs
 from core.generation import model_policy
 from core.logprobs import sequence_logprobs
-from core.utils import (Logger, Precision, cosine_schedule, default_device, load_config, make_optimizer,
-                        resolve_precision, set_seed)
+from core.utils import (Logger, Precision, cosine_schedule, load_config, make_optimizer,
+                        resolve_device, resolve_precision, set_seed)
 from eval.evaluate import EVAL_SETS, evaluate, markdown_table
 
 
@@ -107,11 +107,18 @@ def optimizer_step(model, opt, sched, scaler, max_norm: float) -> tuple[float, b
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
+    ap.add_argument("--device", help="e.g. cuda:1 or cpu; overrides the config's `device` (default auto)")
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args()
     cfg = load_config(args.config, args.overrides)
+    if args.device:
+        cfg.device = args.device
+    train(cfg)
+
+
+def train(cfg):
+    device = resolve_device(cfg.get("device", "auto"))
     set_seed(cfg.seed)
-    device = default_device()
     precision = resolve_precision(cfg.get("precision", "bf16"), device)
     autocast = precision.autocast
     print(f"device {device} | precision {precision.name} (requested {cfg.get('precision', 'bf16')})")

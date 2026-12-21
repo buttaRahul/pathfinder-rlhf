@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from core.utils import Precision, cosine_schedule, load_config, resolve_precision
+from core.utils import Precision, cosine_schedule, load_config, resolve_device, resolve_precision
 
 ROOT = Path(__file__).resolve().parents[1]
 CUDA = torch.device("cuda", 0)
@@ -49,6 +49,39 @@ def test_precision_policy():
     assert Precision("fp32", CUDA).amp_dtype is None
     assert Precision("bf16", CUDA).grad_scaler() is None
     assert isinstance(Precision("fp16", torch.device("cpu")).grad_scaler(), torch.amp.GradScaler)
+
+
+# ---------------------------------------------------------------- device
+def test_resolve_device():
+    assert resolve_device("cpu") == torch.device("cpu")
+    assert resolve_device("auto").type == ("cuda" if torch.cuda.is_available() else "cpu")
+    assert resolve_device(None) == resolve_device("auto")
+    if torch.cuda.is_available():
+        assert resolve_device("cuda:0") == torch.device("cuda", 0)
+        assert torch.cuda.current_device() == 0
+        with pytest.raises(ValueError):
+            resolve_device(f"cuda:{torch.cuda.device_count()}")
+    else:
+        with pytest.raises(RuntimeError):
+            resolve_device("cuda:1")
+
+
+def test_device_flag_overrides_config(monkeypatch, tmp_path):
+    """--device wins over the config's `device` key."""
+    import algos.sft as sft
+    seen = {}
+
+    def fake_train(cfg):
+        seen["device"] = cfg.device
+
+    monkeypatch.setattr(sft, "train", fake_train)
+    cfg = ROOT / "configs" / "sft_moves.yaml"
+    for argv, want in ((["--config", str(cfg)], "auto"),
+                       (["--config", str(cfg), "device=cpu"], "cpu"),
+                       (["--config", str(cfg), "--device", "cuda:1", "device=cpu"], "cuda:1")):
+        monkeypatch.setattr("sys.argv", ["sft", *argv])
+        sft.main()
+        assert seen["device"] == want
 
 
 # ---------------------------------------------------------------- GradScaler step
