@@ -146,29 +146,19 @@ def test_bf16_path_unchanged():
 
 
 # ---------------------------------------------------------------- checkpoint / resume
-TOKENIZER = "Qwen/Qwen2.5-0.5B"
 
 
 @pytest.fixture(scope="module")
-def tiny_setup(tmp_path_factory):
-    """A tiny random Qwen2 saved to disk + 64/8 SFT rows from the real data format."""
-    pytest.importorskip("transformers")
+def tiny_setup(tiny_lm_dir, tmp_path_factory):
+    """tiny_lm_dir (tests/conftest.py) + 64/8 SFT rows from the real data format."""
     import json
     import numpy as np
-    from transformers import Qwen2Config, Qwen2ForCausalLM
-    from core.data import load_tokenizer
     from env.format import format_completion, format_prompt
     from env.maps import sample_map
     from env.solvers import astar
 
     d = tmp_path_factory.mktemp("tiny")
-    tok = load_tokenizer(TOKENIZER)
-    torch.manual_seed(0)
-    Qwen2ForCausalLM(Qwen2Config(
-        vocab_size=len(tok), hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=4,
-        num_key_value_heads=2, max_position_embeddings=512, tie_word_embeddings=True,
-    )).save_pretrained(d / "model")
-    tok.save_pretrained(d / "model")
+    (d / "model").symlink_to(tiny_lm_dir, target_is_directory=True)
     rng = np.random.default_rng(0)
     for split, n in (("train", 64), ("val", 8)):
         with open(d / f"{split}.jsonl", "w") as f:
