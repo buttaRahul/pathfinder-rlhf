@@ -1,4 +1,4 @@
-# rlhf-gridworld
+# pathfinder-rlhf
 
 A from-scratch RLHF stack (SFT → reward model → DPO / PPO / GRPO) on Qwen2.5-0.5B, applied to
 grid path planning. The gold reward is exact (parse, simulate, compare with A*), so reward hacking
@@ -9,8 +9,11 @@ and over-optimization of a learned reward model can be measured directly.
 - [x] `env/`: map generators, A* / detour / greedy / random solvers, gold reward, renderer, tests
 - [x] Frozen eval sets and baseline numbers (`results/baselines.md`)
 - [x] SFT data generator (noisy teacher, moves-only and trace variants)
-- [ ] `core/`: log-probs, masking collator, batched left-padded generation, tests vs TRL
-- [ ] SFT → reward models → DPO → PPO → GRPO → analysis
+- [x] `core/`: per-token log-probs, masking collator, batched left-padded generation, scalar RM/critic heads;
+  tests for log-prob alignment, padding invariance and loss vs the HF labels loss
+- [x] SFT trainer (`algos/sft.py`): full fine-tune that fits an 8 GB RTX 4060
+- [ ] SFT runs for both variants, with eval
+- [ ] Reward models → DPO → PPO → GRPO → analysis
 
 ## Environment
 
@@ -33,6 +36,12 @@ S . . #
 G # . .
 ```
 → `moves: R R D D L L D` or `trace: (0,0) (0,1) ... (3,0) moves: R R D D L L D`
+
+Trap maps: greedy walks into the cup, A* goes around it.
+
+| greedy | A* |
+|---|---|
+| ![greedy on a trap map](results/figures/trap0_greedy.png) | ![A* on a trap map](results/figures/trap0_astar.png) |
 
 ## Baselines (1000 maps per set)
 
