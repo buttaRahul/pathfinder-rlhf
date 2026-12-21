@@ -65,32 +65,42 @@ class LinearPeaks:
             h.remove()
 
 
-def nll_and_grads(model, batches, device, precision: Precision | None):
-    """Mean NLL over target tokens, per-token logprobs, and the (unscaled) grads of the mean NLL."""
-    model.zero_grad(set_to_none=True)
-    scaler = precision.grad_scaler() if precision else None
+def _grads_finite(model) -> bool:
+    return all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None)
+
+
+def nll_and_grads(model, batches, device, precision: Precision | None, max_backoffs: int = 24):
+    """Mean NLL over target tokens, per-token logprobs, and the (unscaled) grads of the mean NLL.
+
+    fp16: loss scaling as in training. GradScaler starts at 2**16, which usually overflows on
+    the first step; in training that step is skipped and the scale halved. Here the pass is
+    redone at half the scale until the grads are finite. -> (..., final scale, n_backoffs)."""
+    scale = 2.0 ** 16 if precision is not None and precision.name == "fp16" else 1.0
     ctx = precision.autocast if precision else torch.enable_grad
     n_tok = sum(int(loss_mask_from_labels(b["labels"], b["start"]).sum()) for b in batches)
-    tot, lps = 0.0, []
-    for b in batches:
-        ids, mask = b["input_ids"].to(device), b["attention_mask"].to(device)
-        m = loss_mask_from_labels(b["labels"], b["start"]).to(device)
-        with ctx():
-            lp = sequence_logprobs(model, ids, mask, start=b["start"], only_mask=m)
-        loss = -(lp * m).sum() / n_tok
-        (scaler.scale(loss) if scaler else loss).backward()
-        tot += loss.item()
-        lps.append(lp[m.bool()].detach().float())
-    scale = 1.0
-    if scaler:
-        scale = scaler.get_scale()
-        for p in model.parameters():  # manual unscale (no optimizer here)
+    for backoffs in range(max_backoffs + 1):
+        model.zero_grad(set_to_none=True)
+        tot, lps = 0.0, []
+        for b in batches:
+            ids, mask = b["input_ids"].to(device), b["attention_mask"].to(device)
+            m = loss_mask_from_labels(b["labels"], b["start"]).to(device)
+            with ctx():
+                lp = sequence_logprobs(model, ids, mask, start=b["start"], only_mask=m)
+            loss = -(lp * m).sum() / n_tok
+            (loss * scale).backward()
+            tot += loss.item()
+            lps.append(lp[m.bool()].detach().float())
+        if _grads_finite(model) or scale <= 1.0:
+            break
+        scale /= 2
+    if scale != 1.0:
+        for p in model.parameters():
             if p.grad is not None:
                 p.grad.div_(scale)
     # on the CPU: a second fp32 copy of 0.5B grads does not fit next to the model on a 16 GB card
     grads = {n: p.grad.detach().to("cpu", copy=True) for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad(set_to_none=True)
-    return tot, torch.cat(lps), grads, scale
+    return tot, torch.cat(lps), grads, scale, backoffs
 
 
 def grad_cosine(g1: dict, g2: dict) -> tuple[float, bool]:
@@ -139,9 +149,9 @@ def main():
         prompts, pairs = pairs_for(tok, args.n, trace)
         batches = [collate_sft(pairs[i: i + args.batch_size], tok.pad_token_id)
                    for i in range(0, len(pairs), args.batch_size)]
-        nll32, lp32, g32, _ = nll_and_grads(model, batches, device, None)
+        nll32, lp32, g32, _, _ = nll_and_grads(model, batches, device, None)
         peaks = LinearPeaks(model)
-        nll16, lp16, g16, scale = nll_and_grads(model, batches, device, precision)
+        nll16, lp16, g16, scale, backoffs = nll_and_grads(model, batches, device, precision)
         peaks.remove()
         cos, grads_finite = grad_cosine(g32, g16)
         del g32, g16
@@ -155,7 +165,7 @@ def main():
             "linear_output_peak": round(max(peaks.peak.values()), 1),
             "linear_output_peak_frac_of_fp16_max": round(max(peaks.peak.values()) / FP16_MAX, 4),
             "top_linear_peaks": {k: round(v, 1) for k, v in top},
-            "grad_cosine_vs_fp32": round(cos, 5), "grads_finite": grads_finite, "loss_scale": scale,
+            "grad_cosine_vs_fp32": round(cos, 5), "grads_finite": grads_finite, "loss_scale": scale, "scale_backoffs": backoffs,
         }
         checks = {
             "logprobs_finite": r["logprobs_finite"],
